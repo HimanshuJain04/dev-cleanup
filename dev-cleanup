@@ -262,9 +262,9 @@ bar_rows() { # stdin: kb \t label ; arg1: max rows ; builds HTML rows, scaled to
 
 render_html() {
   local usedpct="$DISK_PCT"
-  local gcolor="var(--ok)"
-  [ "${usedpct:-0}" -ge 70 ] && gcolor="var(--warn)"
-  [ "${usedpct:-0}" -ge 85 ] && gcolor="var(--bad)"
+  local gcolor="var(--ok)" pillclass="ok" pilltext="Healthy"
+  [ "${usedpct:-0}" -ge 70 ] && { gcolor="var(--warn)"; pillclass="warn"; pilltext="Getting full"; }
+  [ "${usedpct:-0}" -ge 85 ] && { gcolor="var(--bad)"; pillclass="bad"; pilltext="Low space"; }
 
   local repo_rows="" repo base total removable reclaim dirty unmerged
   while IFS=$'\t' read -r repo base total removable reclaim dirty unmerged; do
@@ -292,45 +292,70 @@ render_html() {
 <head>
 <meta charset=utf-8>
 <meta name=viewport content="width=device-width, initial-scale=1">
+<meta name=color-scheme content="light dark">
 <title>Disk dashboard</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--ink:#1a1d21;--muted:#6b7280;--line:#e5e7eb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--accent:#2563eb;--track:#eef0f3;}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0f1115;--card:#171a20;--ink:#e8eaed;--muted:#9aa1ad;--line:#262a31;--track:#20242b;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--accent:#3b82f6;}}
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1a1d21;--muted:#6b7280;--line:#e5e7eb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--accent:#2563eb;--track:#eef0f3;--shadow:0 1px 2px rgba(0,0,0,.05);}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0f1115;--card:#171a20;--ink:#e8eaed;--muted:#9aa1ad;--line:#262a31;--track:#20242b;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--accent:#3b82f6;--shadow:0 1px 2px rgba(0,0,0,.3);}}
+:root[data-theme=dark]{--bg:#0f1115;--card:#171a20;--ink:#e8eaed;--muted:#9aa1ad;--line:#262a31;--track:#20242b;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--accent:#3b82f6;--shadow:0 1px 2px rgba(0,0,0,.3);}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro",Segoe UI,sans-serif;padding:24px 16px}
 .wrap{max-width:960px;margin:0 auto}
 h1{font-size:22px;margin:0 0 4px}
-.sub{color:var(--muted);margin:0 0 20px;font-size:13px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 18px;margin:0 0 16px}
+.sub{color:var(--muted);margin:0;font-size:13px}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:20px}
+.top-actions{display:flex;gap:8px;align-items:center;flex-shrink:0}
+.pill{font-size:12px;font-weight:600;padding:4px 11px;border-radius:999px;border:1px solid var(--line)}
+.pill.ok{color:var(--ok)}.pill.warn{color:var(--warn)}.pill.bad{color:var(--bad)}
+.btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;transition:all .15s}
+.btn:hover{border-color:var(--accent);color:var(--accent)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin:0 0 16px;box-shadow:var(--shadow);animation:fade .35s ease both}
 .card h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 14px;font-weight:600}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .gauge{height:26px;border-radius:8px;background:var(--track);overflow:hidden;position:relative}
-.gauge .used{height:100%;width:${usedpct}%;background:${gcolor};transition:width .4s}
+.gauge .used{height:100%;width:${usedpct}%;background:${gcolor};transition:width .6s ease}
 .stats{display:flex;gap:28px;flex-wrap:wrap;margin-top:14px}
 .stat .k{font-size:12px;color:var(--muted)}
 .stat .v{font-size:20px;font-weight:650}
 .kpis{display:flex;gap:12px;flex-wrap:wrap}
-.kpi{flex:1 1 160px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.kpi{flex:1 1 160px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:var(--shadow);animation:fade .35s ease both}
 .kpi .v{font-size:26px;font-weight:700}
 .kpi .k{font-size:12px;color:var(--muted);margin-top:2px}
 .kpi.good .v{color:var(--accent)}
 .row{display:flex;align-items:center;gap:12px;margin:7px 0}
 .row .lab{width:38%;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
 .row .track{flex:1;height:14px;background:var(--track);border-radius:7px;overflow:hidden}
-.row .fill{height:100%;background:var(--accent);border-radius:7px}
+.row .fill{height:100%;background:var(--accent);border-radius:7px;transition:width .6s ease}
 .row .val{width:72px;text-align:right;font-variant-numeric:tabular-nums;font-size:13px}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+tr:has(td):hover{background:var(--track)}
 th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.note{color:var(--muted);font-size:12px;margin-top:10px}
+.note{color:var(--muted);font-size:12px;margin:0 0 10px}
 .empty{color:var(--muted);font-size:13px}
-.cmd{background:var(--track);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;display:inline-block;margin-top:6px}
+.cmdrow{display:flex;align-items:center;gap:10px;margin:8px 0}
+.cmd{background:var(--track);border-radius:8px;padding:8px 12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;white-space:nowrap}
+.cmddesc{color:var(--muted);font-size:12px;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.copy{font:inherit;font-size:12px;padding:5px 12px;border-radius:7px;border:1px solid var(--line);background:transparent;color:var(--muted);cursor:pointer;transition:all .15s;margin-left:auto;flex-shrink:0}
+.copy:hover{border-color:var(--accent);color:var(--accent)}
+.copy.done{color:var(--ok);border-color:var(--ok)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:all .2s;max-width:80vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 </style>
 </head>
 <body><div class=wrap>
-<h1>Disk dashboard</h1>
-<p class=sub>$VOL_NAME &middot; generated $(date '+%a %d %b %Y, %H:%M')</p>
+<div class=top>
+  <div>
+    <h1>Disk dashboard</h1>
+    <p class=sub>$VOL_NAME &middot; generated $(date '+%a %d %b %Y, %H:%M')</p>
+  </div>
+  <div class=top-actions>
+    <span class="pill $pillclass">$pilltext</span>
+    <button class=btn id=theme type=button>Theme</button>
+  </div>
+</div>
 
 <div class=card>
   <h2>Storage</h2>
@@ -350,7 +375,18 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   <div class="kpi good"><div class=v>~$(hr_kb "$est_total")</div><div class=k>total one command away</div></div>
 </div>
 <div class=card>
-  <span class=note>Reclaim it all safely:</span><br><span class=cmd>dev-cleanup --go</span>
+  <h2>Reclaim now</h2>
+  <p class=note>Frees ~$(hr_kb "$est_total") (worktrees + caches). Branches and personal files are never touched.</p>
+  <div class=cmdrow><code class=cmd>dev-cleanup --go</code><button class=copy data-copy="dev-cleanup --go" type=button>Copy</button></div>
+</div>
+
+<div class=card>
+  <h2>Commands</h2>
+  <div class=cmdrow><code class=cmd>dev-cleanup</code><span class=cmddesc>Report, deletes nothing</span><button class=copy data-copy="dev-cleanup" type=button>Copy</button></div>
+  <div class=cmdrow><code class=cmd>dev-cleanup ui --rescan</code><span class=cmddesc>Refresh this dashboard</span><button class=copy data-copy="dev-cleanup ui --rescan" type=button>Copy</button></div>
+  <div class=cmdrow><code class=cmd>dev-cleanup --go</code><span class=cmddesc>Remove merged+clean worktrees and clear caches</span><button class=copy data-copy="dev-cleanup --go" type=button>Copy</button></div>
+  <div class=cmdrow><code class=cmd>dev-cleanup --worktrees-only</code><span class=cmddesc>Only remove worktrees</span><button class=copy data-copy="dev-cleanup --worktrees-only" type=button>Copy</button></div>
+  <div class=cmdrow><code class=cmd>dev-cleanup --caches-only</code><span class=cmddesc>Only clear caches</span><button class=copy data-copy="dev-cleanup --caches-only" type=button>Copy</button></div>
 </div>
 
 <div class=card>
@@ -373,6 +409,33 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
   $cache_rows
 </div>
 
+<div class=toast id=toast>Copied</div>
+<script>
+(function(){
+  var root=document.documentElement;
+  try{var saved=localStorage.getItem("dc-theme"); if(saved){root.setAttribute("data-theme",saved);}}catch(e){}
+  var tb=document.getElementById("theme");
+  if(tb){tb.addEventListener("click",function(){
+    var cur=root.getAttribute("data-theme");
+    var prefersDark=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var next=cur==="dark"?"light":cur==="light"?"dark":(prefersDark?"light":"dark");
+    root.setAttribute("data-theme",next);
+    try{localStorage.setItem("dc-theme",next);}catch(e){}
+  });}
+  var toast=document.getElementById("toast");
+  function showToast(msg){toast.textContent=msg;toast.classList.add("show");setTimeout(function(){toast.classList.remove("show");},1500);}
+  function fallback(text,ok){var t=document.createElement("textarea");t.value=text;t.style.position="fixed";t.style.opacity="0";document.body.appendChild(t);t.focus();t.select();try{document.execCommand("copy");ok();}catch(e){}document.body.removeChild(t);}
+  var btns=document.querySelectorAll(".copy");
+  for(var i=0;i<btns.length;i++){(function(b){
+    b.addEventListener("click",function(){
+      var text=b.getAttribute("data-copy");
+      function ok(){var old=b.textContent;b.textContent="Copied";b.classList.add("done");showToast("Copied:  "+text);setTimeout(function(){b.textContent=old;b.classList.remove("done");},1200);}
+      if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(ok,function(){fallback(text,ok);});}
+      else{fallback(text,ok);}
+    });
+  })(btns[i]);}
+})();
+</script>
 </div></body></html>
 HTML
 }
