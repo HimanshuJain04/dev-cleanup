@@ -1,0 +1,422 @@
+#!/usr/bin/env bash
+# dev-cleanup: report, clean, and visualize dev disk usage.
+# Safe by design: removes only merged+clean git worktrees (never --force,
+# never deletes branches) and regenerable caches (.turbo, npm, pnpm).
+# Personal files are reported, never touched.
+set -o pipefail
+
+VERSION="1.0.0"
+CONFIG_DIR="$HOME/.config/dev-cleanup"
+CONFIG="$CONFIG_DIR/config"
+CACHE_DIR="$HOME/.cache/dev-cleanup"
+SCAN_TSV="$CACHE_DIR/scan.tsv"
+SCAN_STAMP="$CACHE_DIR/scan.stamp"
+DASHBOARD="$CACHE_DIR/dashboard.html"
+DATA_VOL="/System/Volumes/Data"
+
+THRESHOLD_GB=40
+REPOS=()
+SEARCH_ROOTS=("$HOME" "$HOME/codes")
+SCAN_MAX_AGE_HOURS=24
+
+mkdir -p "$CONFIG_DIR" "$CACHE_DIR"
+
+seed_config() {
+  cat > "$CONFIG" <<EOF
+# dev-cleanup config (sourced as bash)
+# Notify when free space drops below this many GB:
+THRESHOLD_GB=40
+# Repos to manage. Auto-discovery also scans SEARCH_ROOTS, so you usually
+# only add a repo here if it lives outside those roots.
+# Example:
+#   REPOS=(
+#     "\$HOME/work/my-monorepo"
+#   )
+REPOS=()
+# Where auto-discovery looks for git repos (max depth 3):
+SEARCH_ROOTS=("\$HOME" "\$HOME/codes")
+# Re-scan the "where it goes" disk map if older than this many hours:
+SCAN_MAX_AGE_HOURS=24
+EOF
+}
+
+[ -f "$CONFIG" ] || seed_config
+# shellcheck disable=SC1090
+. "$CONFIG"
+
+# ---------- helpers ----------
+hr_kb() {
+  awk -v k="${1:-0}" 'BEGIN{
+    if(k>=1073741824) printf "%.1f TB", k/1073741824;
+    else if(k>=1048576) printf "%.1f GB", k/1048576;
+    else if(k>=1024) printf "%.0f MB", k/1024;
+    else printf "%d KB", k;
+  }'
+}
+
+read_disk() {
+  set -- $(df -k "$DATA_VOL" 2>/dev/null | tail -1)
+  DISK_TOTAL_KB=${2:-0}; DISK_USED_KB=${3:-0}; DISK_FREE_KB=${4:-0}; DISK_PCT=${5%\%}
+  DISK_FREE_GB=$(( DISK_FREE_KB / 1048576 ))
+  VOL_NAME=$(diskutil info "$DATA_VOL" 2>/dev/null | awk -F: '/Volume Name/{gsub(/^[ \t]+/,"",$2); print $2; exit}')
+  [ -n "$VOL_NAME" ] || VOL_NAME="Macintosh HD"
+}
+
+detect_base() {
+  local repo="$1" b cand
+  b=$(git -C "$repo" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null)
+  if [ -n "$b" ]; then echo "${b#refs/remotes/}"; return; fi
+  for cand in origin/dev origin/main origin/master; do
+    git -C "$repo" rev-parse --verify --quiet "$cand" >/dev/null 2>&1 && { echo "$cand"; return; }
+  done
+  echo "origin/HEAD"
+}
+
+discover_repos() {
+  { [ ${#REPOS[@]} -gt 0 ] && printf '%s\n' "${REPOS[@]}"
+    find "${SEARCH_ROOTS[@]}" -maxdepth 3 -name .git -type d -prune 2>/dev/null \
+      | sed 's#/\.git$##'
+  } | awk 'NF' | grep -v '/\.' | awk '!seen[$0]++'
+}
+
+slug_of() { echo "$1" | tr '/ ' '__'; }
+
+turbo_paths() { # fast: known turbo cache locations, no tree walk
+  local repo="$1" p
+  for p in "$repo/.turbo" "$repo"/apps/*/.turbo "$repo"/packages/*/.turbo "$repo"/*/.turbo; do
+    [ -d "$p" ] && echo "$p"
+  done
+}
+
+# ---------- data gathering (fast: git + df + bounded du) ----------
+gather() {
+  read_disk
+  : > "$CACHE_DIR/repos.tsv"
+  : > "$CACHE_DIR/caches.tsv"
+  TOTAL_REMOVABLE=0; TOTAL_RECLAIM_KB=0
+
+  while IFS= read -r repo; do
+    [ -d "$repo/.git" ] || continue
+    local base slug rmfile main total removable dirty unmerged reclaim wt head sz turbo
+    base=$(detect_base "$repo")
+    slug=$(slug_of "$repo")
+    rmfile="$CACHE_DIR/remove-$slug.txt"; : > "$rmfile"
+    main=$(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2; exit}')
+    total=0; removable=0; dirty=0; unmerged=0; reclaim=0
+    while IFS= read -r wt; do
+      [ "$wt" = "$main" ] && continue
+      [ -d "$wt" ] || continue
+      total=$((total+1))
+      if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then dirty=$((dirty+1)); continue; fi
+      head=$(git -C "$wt" rev-parse HEAD 2>/dev/null)
+      if git -C "$repo" merge-base --is-ancestor "$head" "$base" 2>/dev/null; then
+        removable=$((removable+1)); echo "$wt" >> "$rmfile"
+        sz=$(du -sk "$wt" 2>/dev/null | awk '{print $1}'); reclaim=$((reclaim+${sz:-0}))
+      else
+        unmerged=$((unmerged+1))
+      fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}')
+
+    printf '%s\t%s\t%d\t%d\t%d\t%d\t%d\n' "$repo" "$base" "$total" "$removable" "$reclaim" "$dirty" "$unmerged" >> "$CACHE_DIR/repos.tsv"
+    TOTAL_REMOVABLE=$((TOTAL_REMOVABLE+removable)); TOTAL_RECLAIM_KB=$((TOTAL_RECLAIM_KB+reclaim))
+
+    turbo=$(turbo_paths "$repo" | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}')
+    [ "${turbo:-0}" -gt 0 ] && printf '%d\t%s\n' "$turbo" "$repo .turbo" >> "$CACHE_DIR/caches.tsv"
+  done <<< "$(discover_repos)"
+
+  local d k
+  for d in "$HOME/.npm/_cacache" "$HOME/Library/Caches/pnpm" "$HOME/.pnpm-store" "$HOME/Library/pnpm/store"; do
+    [ -d "$d" ] || continue
+    k=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+    [ "${k:-0}" -gt 0 ] && printf '%d\t%s\n' "${k:-0}" "$d" >> "$CACHE_DIR/caches.tsv"
+  done
+  TOTAL_CACHE_KB=$(awk '{s+=$1} END{print s+0}' "$CACHE_DIR/caches.tsv")
+}
+
+# ---------- slow disk map (cached) ----------
+scan_breakdown() {
+  echo "Mapping where space goes (du over your home + /Applications). This can take a few minutes..." >&2
+  { du -skx "$HOME"/* 2>/dev/null; du -skx /Applications 2>/dev/null; } \
+    | sort -rn > "$SCAN_TSV.tmp" && mv "$SCAN_TSV.tmp" "$SCAN_TSV"
+  date +%s > "$SCAN_STAMP"
+}
+
+scan_is_stale() {
+  [ -f "$SCAN_TSV" ] || return 0
+  [ -f "$SCAN_STAMP" ] || return 0
+  local now stamp age_h
+  now=$(date +%s); stamp=$(cat "$SCAN_STAMP" 2>/dev/null || echo 0)
+  age_h=$(( (now - stamp) / 3600 ))
+  [ "$age_h" -ge "${SCAN_MAX_AGE_HOURS:-24}" ]
+}
+
+# ---------- removal (safe) ----------
+remove_repo() {
+  local repo="$1" rmfile="$2"
+  [ -s "$rmfile" ] || return 0
+  local allfile keptfile finalfile main
+  allfile=$(mktemp); keptfile=$(mktemp); finalfile=$(mktemp)
+  git -C "$repo" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}' > "$allfile"
+  main=$(head -1 "$allfile")
+  local p
+  while IFS= read -r p; do
+    [ "$p" = "$main" ] && continue
+    grep -Fxq "$p" "$rmfile" || echo "$p" >> "$keptfile"
+  done < "$allfile"
+  touch "$keptfile"
+  local r k skip
+  while IFS= read -r r; do
+    skip=no
+    while IFS= read -r k; do
+      case "$k" in "$r"/*) skip=yes; break;; esac
+    done < "$keptfile"
+    if [ "$skip" = yes ]; then echo "  skip (holds kept child): $r"; else echo "$r" >> "$finalfile"; fi
+  done < "$rmfile"
+  touch "$finalfile"
+  local wt err
+  awk '{n=gsub(/\//,"/"); print n"\t"$0}' "$finalfile" | sort -rn | cut -f2- | while IFS= read -r wt; do
+    err=$(git -C "$repo" worktree remove "$wt" 2>&1)
+    if [ $? -eq 0 ]; then echo "  removed: $wt"; else echo "  kept (git refused): $wt :: $(echo "$err" | tr '\n' ' ')"; fi
+  done
+  git -C "$repo" worktree prune 2>/dev/null
+  rm -f "$allfile" "$keptfile" "$finalfile"
+}
+
+clear_caches() {
+  local freed_before freed_after repo d
+  echo "Clearing regenerable caches..."
+  while IFS= read -r repo; do
+    [ -d "$repo/.git" ] || continue
+    turbo_paths "$repo" | while IFS= read -r t; do rm -rf "$t" 2>/dev/null; done
+    echo "  cleared .turbo in $repo"
+  done <<< "$(discover_repos)"
+  for d in "$HOME/.npm/_cacache" "$HOME/Library/Caches/pnpm"; do
+    [ -d "$d" ] && { rm -rf "$d" 2>/dev/null && echo "  cleared $d"; }
+  done
+  command -v pnpm >/dev/null 2>&1 && pnpm store prune >/dev/null 2>&1 && echo "  pnpm store pruned"
+}
+
+# ---------- commands ----------
+cmd_report() {
+  echo "Gathering (git + disk)..."
+  gather
+  echo
+  echo "Disk: $VOL_NAME  $(hr_kb "$DISK_USED_KB") used / $(hr_kb "$DISK_TOTAL_KB")  (${DISK_PCT}% full, $(hr_kb "$DISK_FREE_KB") free)"
+  echo
+  printf "%-45s %-16s %5s %5s %5s %10s\n" "REPO" "BASE" "WT" "RMV" "DIRTY" "RECLAIM"
+  while IFS=$'\t' read -r repo base total removable reclaim dirty unmerged; do
+    printf "%-45s %-16s %5d %5d %5d %10s\n" "${repo/#$HOME/~}" "$base" "$total" "$removable" "$dirty" "$(hr_kb "$reclaim")"
+  done < "$CACHE_DIR/repos.tsv"
+  echo
+  echo "Removable worktrees: $TOTAL_REMOVABLE  (merged into base + clean)"
+  echo "Reclaimable from worktrees: ~$(hr_kb "$TOTAL_RECLAIM_KB")"
+  echo "Reclaimable from caches:    ~$(hr_kb "$TOTAL_CACHE_KB")"
+  echo "Estimated total free-up:    ~$(hr_kb $((TOTAL_RECLAIM_KB + TOTAL_CACHE_KB)))"
+  echo
+  echo "Run 'dev-cleanup --go' to clean, or 'dev-cleanup ui' for the visual dashboard."
+}
+
+cmd_go() {
+  local only="${1:-all}"
+  echo "Fetching latest refs so 'merged' is accurate..."
+  while IFS= read -r repo; do
+    [ -d "$repo/.git" ] || continue
+    ( cd "$repo" && git fetch origin --quiet 2>/dev/null ) && echo "  fetched $repo"
+  done <<< "$(discover_repos)"
+  gather
+  read_disk; local before=$DISK_FREE_KB
+  if [ "$only" != "caches-only" ]; then
+    echo; echo "Removing merged+clean worktrees (no --force, branches kept)..."
+    while IFS=$'\t' read -r repo base total removable reclaim dirty unmerged; do
+      [ "$removable" -gt 0 ] || continue
+      echo "Repo: $repo ($removable removable)"
+      remove_repo "$repo" "$CACHE_DIR/remove-$(slug_of "$repo").txt"
+    done < "$CACHE_DIR/repos.tsv"
+  fi
+  [ "$only" != "worktrees-only" ] && { echo; clear_caches; }
+  read_disk; local after=$DISK_FREE_KB
+  echo
+  echo "Done. Free space: $(hr_kb "$before") -> $(hr_kb "$after")  (reclaimed ~$(hr_kb $((after - before))))"
+}
+
+cmd_check() {
+  read_disk
+  if [ "$DISK_FREE_GB" -lt "$THRESHOLD_GB" ]; then
+    osascript -e "display notification \"Only ${DISK_FREE_GB} GB free on $VOL_NAME. Run dev-cleanup to reclaim space.\" with title \"Disk space low\" sound name \"Basso\"" 2>/dev/null
+    echo "ALERT: ${DISK_FREE_GB} GB free (threshold ${THRESHOLD_GB} GB)"
+  else
+    echo "OK: ${DISK_FREE_GB} GB free (threshold ${THRESHOLD_GB} GB)"
+  fi
+}
+
+bar_rows() { # stdin: kb \t label ; arg1: max rows ; builds HTML rows, scaled to first(max) value
+  awk -F'\t' -v max="${1:-12}" '
+    NR==1{top=$1}
+    NR<=max{
+      kb=$1; label=$2; pct=(top>0)?(kb*100/top):0;
+      hu = (kb>=1048576)? sprintf("%.1f GB", kb/1048576) : (kb>=1024)? sprintf("%.0f MB", kb/1024) : sprintf("%d KB", kb);
+      gsub(/&/,"\\&amp;",label); gsub(/</,"\\&lt;",label); gsub(/>/,"\\&gt;",label);
+      printf "<div class=row><div class=lab title=\"%s\">%s</div><div class=track><div class=fill style=\"width:%.1f%%\"></div></div><div class=val>%s</div></div>\n", label, label, pct, hu;
+    }'
+}
+
+render_html() {
+  local usedpct="$DISK_PCT"
+  local gcolor="var(--ok)"
+  [ "${usedpct:-0}" -ge 70 ] && gcolor="var(--warn)"
+  [ "${usedpct:-0}" -ge 85 ] && gcolor="var(--bad)"
+
+  local repo_rows="" repo base total removable reclaim dirty unmerged
+  while IFS=$'\t' read -r repo base total removable reclaim dirty unmerged; do
+    repo_rows="$repo_rows<tr><td class=mono>${repo/#$HOME/~}</td><td>$base</td><td class=num>$total</td><td class=num><b>$removable</b></td><td class=num>$dirty</td><td class=num>$unmerged</td><td class=num>$(hr_kb "$reclaim")</td></tr>"
+  done < "$CACHE_DIR/repos.tsv"
+
+  local cache_rows=""
+  cache_rows=$(sort -rn "$CACHE_DIR/caches.tsv" 2>/dev/null | sed "s#$HOME#~#g" | bar_rows 10)
+  local map_rows map_note
+  if [ -f "$SCAN_TSV" ]; then
+    map_rows=$(sed 's#\t'"$(printf '%s' "$HOME" | sed 's/[&/\]/\\&/g')"'#\t~#' "$SCAN_TSV" | bar_rows 14)
+    local stamp now age
+    stamp=$(cat "$SCAN_STAMP" 2>/dev/null || echo 0); now=$(date +%s); age=$(( (now-stamp)/60 ))
+    map_note="Last mapped ${age} min ago. Refresh with <span class=mono>dev-cleanup ui --rescan</span>."
+  else
+    map_rows="<div class=empty>Not mapped yet. Run <span class=mono>dev-cleanup ui --rescan</span> to see where space goes (takes a few minutes).</div>"
+    map_note=""
+  fi
+
+  local est_total=$((TOTAL_RECLAIM_KB + TOTAL_CACHE_KB))
+
+  cat > "$DASHBOARD" <<HTML
+<!doctype html>
+<html lang=en>
+<head>
+<meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
+<title>Disk dashboard</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1a1d21;--muted:#6b7280;--line:#e5e7eb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--accent:#2563eb;--track:#eef0f3;}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0f1115;--card:#171a20;--ink:#e8eaed;--muted:#9aa1ad;--line:#262a31;--track:#20242b;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--accent:#3b82f6;}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro",Segoe UI,sans-serif;padding:24px 16px}
+.wrap{max-width:960px;margin:0 auto}
+h1{font-size:22px;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 20px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 18px;margin:0 0 16px}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 14px;font-weight:600}
+.gauge{height:26px;border-radius:8px;background:var(--track);overflow:hidden;position:relative}
+.gauge .used{height:100%;width:${usedpct}%;background:${gcolor};transition:width .4s}
+.stats{display:flex;gap:28px;flex-wrap:wrap;margin-top:14px}
+.stat .k{font-size:12px;color:var(--muted)}
+.stat .v{font-size:20px;font-weight:650}
+.kpis{display:flex;gap:12px;flex-wrap:wrap}
+.kpi{flex:1 1 160px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.kpi .v{font-size:26px;font-weight:700}
+.kpi .k{font-size:12px;color:var(--muted);margin-top:2px}
+.kpi.good .v{color:var(--accent)}
+.row{display:flex;align-items:center;gap:12px;margin:7px 0}
+.row .lab{width:38%;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+.row .track{flex:1;height:14px;background:var(--track);border-radius:7px;overflow:hidden}
+.row .fill{height:100%;background:var(--accent);border-radius:7px}
+.row .val{width:72px;text-align:right;font-variant-numeric:tabular-nums;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.note{color:var(--muted);font-size:12px;margin-top:10px}
+.empty{color:var(--muted);font-size:13px}
+.cmd{background:var(--track);border-radius:8px;padding:10px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;display:inline-block;margin-top:6px}
+</style>
+</head>
+<body><div class=wrap>
+<h1>Disk dashboard</h1>
+<p class=sub>$VOL_NAME &middot; generated $(date '+%a %d %b %Y, %H:%M')</p>
+
+<div class=card>
+  <h2>Storage</h2>
+  <div class=gauge><div class=used></div></div>
+  <div class=stats>
+    <div class=stat><div class=k>Used</div><div class=v>$(hr_kb "$DISK_USED_KB")</div></div>
+    <div class=stat><div class=k>Free</div><div class=v style="color:${gcolor}">$(hr_kb "$DISK_FREE_KB")</div></div>
+    <div class=stat><div class=k>Total</div><div class=v>$(hr_kb "$DISK_TOTAL_KB")</div></div>
+    <div class=stat><div class=k>Full</div><div class=v>${usedpct}%</div></div>
+  </div>
+</div>
+
+<div class=kpis>
+  <div class="kpi good"><div class=v>$TOTAL_REMOVABLE</div><div class=k>removable worktrees (merged + clean)</div></div>
+  <div class=kpi><div class=v>~$(hr_kb "$TOTAL_RECLAIM_KB")</div><div class=k>reclaimable from worktrees</div></div>
+  <div class=kpi><div class=v>~$(hr_kb "$TOTAL_CACHE_KB")</div><div class=k>reclaimable from caches</div></div>
+  <div class="kpi good"><div class=v>~$(hr_kb "$est_total")</div><div class=k>total one command away</div></div>
+</div>
+<div class=card>
+  <span class=note>Reclaim it all safely:</span><br><span class=cmd>dev-cleanup --go</span>
+</div>
+
+<div class=card>
+  <h2>Where it goes</h2>
+  $map_rows
+  <div class=note>$map_note</div>
+</div>
+
+<div class=card>
+  <h2>Repos &amp; worktrees</h2>
+  <table>
+    <tr><th>Repo</th><th>Base</th><th class=num>Worktrees</th><th class=num>Removable</th><th class=num>Dirty</th><th class=num>Unmerged</th><th class=num>Reclaim</th></tr>
+    $repo_rows
+  </table>
+  <div class=note>Removable = branch merged into base and working tree clean. Dirty and unmerged are kept.</div>
+</div>
+
+<div class=card>
+  <h2>Caches (regenerable)</h2>
+  $cache_rows
+</div>
+
+</div></body></html>
+HTML
+}
+
+cmd_ui() {
+  local rescan=no
+  [ "${1:-}" = "--rescan" ] && rescan=yes
+  echo "Gathering (git + disk)..."
+  gather
+  if [ "$rescan" = yes ] || scan_is_stale; then scan_breakdown; fi
+  render_html
+  echo "Dashboard: $DASHBOARD"
+  open "$DASHBOARD" 2>/dev/null && echo "Opened in browser." || echo "Open it manually: $DASHBOARD"
+}
+
+usage() {
+  cat <<EOF
+dev-cleanup $VERSION  -  report, clean, and visualize dev disk usage
+
+USAGE
+  dev-cleanup                 Report only (deletes nothing)
+  dev-cleanup ui [--rescan]   Open the visual dashboard (--rescan remaps "where it goes")
+  dev-cleanup --go            Fetch, remove merged+clean worktrees, clear caches
+  dev-cleanup --worktrees-only   Only remove worktrees
+  dev-cleanup --caches-only      Only clear caches
+  dev-cleanup --check         Notify if free space < ${THRESHOLD_GB}GB (used by the launchd agent)
+  dev-cleanup --help
+
+SAFETY
+  - Removes only worktrees whose branch is merged into base AND whose tree is clean.
+  - Never uses 'git worktree remove --force'; never deletes branches.
+  - Caches cleared: .turbo, npm cache, pnpm store. Personal files are never touched.
+
+CONFIG  $CONFIG
+EOF
+}
+
+case "${1:-report}" in
+  report|"")        cmd_report ;;
+  ui)               shift; cmd_ui "$@" ;;
+  --go|go)          cmd_go all ;;
+  --worktrees-only) cmd_go worktrees-only ;;
+  --caches-only)    cmd_go caches-only ;;
+  --check|check)    cmd_check ;;
+  -h|--help|help)   usage ;;
+  *) echo "Unknown option: $1"; echo; usage; exit 1 ;;
+esac
